@@ -12,6 +12,7 @@ public class TabacchinoCreateDTO {
 
     @NotBlank(message = "L'email è obbligatoria")
     @Email(message = "Formato email non valido")
+    @Size(max = 255, message = "Testo troppo lungo (massimo 255 caratteri)")
     private String email;
 
     @NotBlank(message = "La password è obbligatoria")
@@ -20,21 +21,29 @@ public class TabacchinoCreateDTO {
 
     // Dati anagrafici del titolare
     @NotBlank(message = "Il nome è obbligatorio")
+    @Size(max = 100, message = "Testo troppo lungo (massimo 100 caratteri)")
     private String nome;
 
     @NotBlank(message = "Il cognome è obbligatorio")
+    @Size(max = 100, message = "Testo troppo lungo (massimo 100 caratteri)")
     private String cognome;
 
     // Dati della rivendita
     @NotBlank(message = "La ragione sociale è obbligatoria")
+    @Size(max = 255, message = "Testo troppo lungo (massimo 255 caratteri)")
     private String ragioneSociale;
 
     @NotBlank(message = "Il codice fiscale è obbligatorio")
+    @Size(max = 20, message = "Testo troppo lungo (massimo 20 caratteri)")
     private String codiceFiscale;
 
+    @Size(max = 20, message = "Testo troppo lungo (massimo 20 caratteri)")
     private String partitaIva;
+    @Size(max = 50, message = "Testo troppo lungo (massimo 50 caratteri)")
     private String codiceRivendita;
+    @Size(max = 50, message = "Testo troppo lungo (massimo 50 caratteri)")
     private String telefono;
+    @Size(max = 500, message = "Testo troppo lungo (massimo 500 caratteri)")
     private String indirizzo;
 
     public TabacchinoCreateDTO() {

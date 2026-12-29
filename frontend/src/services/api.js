@@ -1,3 +1,5 @@
+import { outbox } from './outbox.js';
+
 /**
  * API Service for Gestionale GV
  * In development, Vite dev server proxies /api requests to http://localhost:8080.
@@ -9,8 +11,8 @@ const getApiBase = () => {
     return import.meta.env.VITE_API_URL.replace(/\/+$/, '') + '/api/v1';
   }
   if (typeof window !== 'undefined' && window.location.hostname.includes('sslip.io')) {
-    const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
-    return `${protocol}//api-gestionale.51.38.98.213.sslip.io/api/v1`;
+    // Sempre https: password e token non devono viaggiare in chiaro
+    return `https://api-gestionale.51.38.98.213.sslip.io/api/v1`;
   }
   return '/api/v1';
 };
@@ -58,7 +60,16 @@ export const tokenStorage = {
 // Emesso a ogni chiamata API fallita per problemi di rete (backend irraggiungibile, timeout)
 export const NETWORK_ERROR_EVENT = 'api:network-error';
 
-async function request(endpoint, { timeoutMs, ...options } = {}) {
+// Emesso quando le operazioni rimaste in sospeso sono state inviate: le viste ricaricano i dati
+export const OUTBOX_SYNCED_EVENT = 'api:outbox-synced';
+// Emesso con l'elenco (detail) delle operazioni in sospeso che non è stato possibile registrare
+export const OUTBOX_REJECTED_EVENT = 'api:outbox-rejected';
+
+const DEFAULT_TIMEOUT_MS = 20000;
+// Risposte del reverse proxy quando il backend è giù o si sta riavviando, e database non raggiungibile
+const UNAVAILABLE_STATUSES = [502, 503, 504];
+
+async function request(endpoint, { timeoutMs = DEFAULT_TIMEOUT_MS, silent = false, ...options } = {}) {
   const token = tokenStorage.get();
   // Con FormData il browser imposta da solo Content-Type multipart con il boundary
   const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
@@ -68,12 +79,12 @@ async function request(endpoint, { timeoutMs, ...options } = {}) {
     ...options.headers,
   };
 
-  const controller = timeoutMs ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   const config = {
     ...options,
     headers,
-    ...(controller ? { signal: controller.signal } : {}),
+    signal: controller.signal,
   };
 
   try {
@@ -91,7 +102,12 @@ async function request(endpoint, { timeoutMs, ...options } = {}) {
       const error = new Error(errorMsg);
       error.status = response.status;
       error.data = data;
-      if (response.status === 401 && token) {
+      error.isUnavailable = UNAVAILABLE_STATUSES.includes(response.status);
+      if (error.isUnavailable && !silent && endpoint !== '/health') {
+        window.dispatchEvent(new CustomEvent(NETWORK_ERROR_EVENT));
+      }
+      // Il token può essere cambiato mentre la richiesta era in volo: non si chiude la sessione nuova
+      if (response.status === 401 && token && token === tokenStorage.get()) {
         tokenStorage.clear();
         window.dispatchEvent(new CustomEvent('auth:expired'));
       }
@@ -104,16 +120,97 @@ async function request(endpoint, { timeoutMs, ...options } = {}) {
     if (err.name === 'AbortError' || (err.name === 'TypeError' && /fetch|network|load failed/i.test(err.message))) {
       const netError = new Error('NETWORK_ERROR');
       netError.isNetworkError = true;
-      if (endpoint !== '/health' && typeof window !== 'undefined') {
+      if (!silent && endpoint !== '/health' && typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent(NETWORK_ERROR_EVENT));
       }
       throw netError;
     }
     throw err;
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
+
+// La coda appartiene all'utente che ha registrato l'operazione: un altro account sullo stesso dispositivo non la invia
+const currentOwner = () => {
+  const user = tokenStorage.getUser();
+  return String(user?.id ?? user?.email ?? '');
+};
+
+const isRetryable = (err) => Boolean(err.isNetworkError || err.isUnavailable || err.status === 401);
+
+const sendItem = (item, options = {}) => request(item.endpoint, {
+  method: 'POST',
+  body: JSON.stringify(item.body),
+  headers: { 'Idempotency-Key': item.key },
+  ...options,
+});
+
+// Operazioni con una richiesta già in volo: la coda non le reinvia finché non hanno una risposta
+const sending = new Set();
+
+/**
+ * Registra un'operazione senza rischio di perderla o duplicarla. Se il server non risponde l'errore ha
+ * `queued: true`: l'operazione è in coda e parte da sola, quindi l'utente non deve reinserirla.
+ */
+async function recordOperation(endpoint, body, label, options) {
+  const item = outbox.add(currentOwner(), endpoint, body, label);
+  sending.add(item.key);
+  try {
+    const result = await sendItem(item, options);
+    outbox.remove(item.key);
+    return result;
+  } catch (err) {
+    if (isRetryable(err)) err.queued = true;
+    else outbox.remove(item.key);
+    throw err;
+  } finally {
+    sending.delete(item.key);
+  }
+}
+
+let flushing = null;
+
+async function sendPending() {
+  const owner = currentOwner();
+  if (!tokenStorage.get()) return;
+  let sent = 0;
+  const rejected = [];
+  for (const item of outbox.list(owner)) {
+    if (sending.has(item.key)) continue;
+    // Il server registra alla data di oggi: un'operazione di ieri falserebbe la giornata, meglio segnalarla
+    if (new Date(item.createdAt).toDateString() !== new Date().toDateString()) {
+      outbox.remove(item.key);
+      rejected.push({ ...item, reason: 'di un giorno precedente' });
+      continue;
+    }
+    sending.add(item.key);
+    try {
+      await sendItem(item, { silent: true });
+      outbox.remove(item.key);
+      sent += 1;
+    } catch (err) {
+      // Rete o server ancora giù: si riprova al prossimo controllo, nell'ordine di inserimento
+      if (isRetryable(err) || err.status >= 500 || err.status === 429) break;
+      outbox.remove(item.key);
+      rejected.push({ ...item, reason: err.message });
+    } finally {
+      sending.delete(item.key);
+    }
+  }
+  if (sent) window.dispatchEvent(new CustomEvent(OUTBOX_SYNCED_EVENT));
+  if (rejected.length) window.dispatchEvent(new CustomEvent(OUTBOX_REJECTED_EVENT, { detail: rejected }));
+}
+
+/** Invia le operazioni in sospeso dell'utente corrente (una sola esecuzione alla volta). */
+export function flushOutbox() {
+  if (!flushing) flushing = sendPending().finally(() => { flushing = null; });
+  return flushing;
+}
+
+export const pendingOperations = () => outbox.list(currentOwner());
+
+const euro = (n) => `€ ${Number(n).toFixed(2).replace('.', ',')}`;
 
 export const api = {
   // Auth endpoints
@@ -172,11 +269,9 @@ export const api = {
     getSalesToday: async () => {
       return await request('/gv/sales/today');
     },
-    updateSaleAndLog: async (price, delta, timeRecorded) => {
-      return await request('/gv/sales/transaction', {
-        method: 'POST',
-        body: JSON.stringify({ price, delta, timeRecorded }),
-      });
+    updateSaleAndLog: async (price, delta, timeRecorded, options) => {
+      const label = `${delta > 0 ? 'Vendita' : 'Storno'} di ${Math.abs(delta)} da ${euro(price)}`;
+      return await recordOperation('/gv/sales/transaction', { price, delta, timeRecorded }, label, options);
     },
     resetSalesToday: async () => {
       return await request('/gv/sales/reset', {
@@ -187,10 +282,8 @@ export const api = {
       return await request('/gv/winnings/today');
     },
     addWinningAndLog: async (data) => {
-      return await request('/gv/winnings/transaction', {
-        method: 'POST',
-        body: JSON.stringify(data),
-      });
+      const label = `${data.type === 'closing' ? 'Chiusura serale' : 'Vincita'} di ${euro(data.amount)}`;
+      return await recordOperation('/gv/winnings/transaction', data, label);
     },
     getTransactionsToday: async () => {
       return await request('/gv/transactions/today');
@@ -205,16 +298,11 @@ export const api = {
       return await request(`/gv/purchases${query}`);
     },
     updateStecca: async (price, delta) => {
-      return await request('/gv/purchases/stecca', {
-        method: 'POST',
-        body: JSON.stringify({ price, delta }),
-      });
+      const label = `${delta > 0 ? 'Carico' : 'Storno'} di ${Math.abs(delta)} ${Math.abs(delta) === 1 ? 'stecca' : 'stecche'} da ${euro(price)}`;
+      return await recordOperation('/gv/purchases/stecca', { price, delta }, label);
     },
     addSingles: async (data) => {
-      return await request('/gv/purchases/singles', {
-        method: 'POST',
-        body: JSON.stringify(data),
-      });
+      return await recordOperation('/gv/purchases/singles', data, `Carico di ${data.tickets} singoli da ${euro(data.price)}`);
     },
     deletePurchase: async (id) => {
       return await request(`/gv/purchases/${id}`, {
@@ -227,13 +315,11 @@ export const api = {
       return await request('/gv/purchases/invoice/preview', {
         method: 'POST',
         body,
+        timeoutMs: 60000,
       });
     },
     importInvoice: async (data) => {
-      return await request('/gv/purchases/invoice/import', {
-        method: 'POST',
-        body: JSON.stringify(data),
-      });
+      return await recordOperation('/gv/purchases/invoice/import', data, `Fattura Lottomatica ${data.orderNumber || ''}`.trim());
     },
     getStatistics: async (period = 'day', date = null) => {
       const params = new URLSearchParams();

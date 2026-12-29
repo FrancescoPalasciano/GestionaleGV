@@ -36,15 +36,16 @@ import java.util.regex.Pattern;
 public class LottomaticaInvoiceParser {
 
     private static final int MAX_PAGES = 10;
+    private static final int MAX_LINE_LENGTH = 300;
 
     // Simbolo valuta opzionale: nel PDF l'€ è spesso un glifo non standard, quindi accetta un qualsiasi simbolo
     private static final String CURRENCY = "[^\\p{L}\\p{N}\\s]?";
     private static final String AMOUNT = "(\\d{1,3}(?:\\.\\d{3})*(?:,\\d{1,2})?|\\d+(?:,\\d{1,2})?)";
 
     private static final Pattern HEADER = Pattern.compile("^PACCHI\\s+BIGLIETTI\\s+IMPORTO$", Pattern.CASE_INSENSITIVE);
-    private static final Pattern TOTALS = Pattern.compile("^(\\d+)\\s+(\\d+)\\s+" + CURRENCY + "\\s*" + AMOUNT + "$");
+    private static final Pattern TOTALS = Pattern.compile("^(\\d{1,7})\\s+(\\d{1,7})\\s+" + CURRENCY + "\\s*" + AMOUNT + "$");
     private static final Pattern TIER = Pattern.compile("^(\\d{1,3}(?:,\\d{1,2})?)\\s*" + CURRENCY + "$");
-    private static final Pattern ITEM = Pattern.compile("^(.*?\\p{L}.*?)\\s+(\\d+)\\s+(\\d+)\\s+" + CURRENCY + "\\s*" + AMOUNT + "$");
+    private static final Pattern ITEM = Pattern.compile("^(.*?\\p{L}.*?)\\s+(\\d{1,7})\\s+(\\d{1,7})\\s+" + CURRENCY + "\\s*" + AMOUNT + "$");
     private static final Pattern END_OF_ITEMS = Pattern.compile("^Costi\\b.*", Pattern.CASE_INSENSITIVE);
     private static final Pattern ORDER_DATE = Pattern.compile("Ordine effettuato il\\s+(\\d{2}/\\d{2}/\\d{4})", Pattern.CASE_INSENSITIVE);
     private static final Pattern ORDER_NUMBER_IN_FILENAME = Pattern.compile("(\\d{5,20})");
@@ -80,7 +81,8 @@ public class LottomaticaInvoiceParser {
 
         for (String rawLine : text.split("\\R")) {
             String line = rawLine.replace(' ', ' ').trim().replaceAll("\\s+", " ");
-            if (line.isEmpty()) continue;
+            // Le righe reali sono corte: quelle enormi di un PDF costruito ad arte rallenterebbero le regex
+            if (line.isEmpty() || line.length() > MAX_LINE_LENGTH) continue;
 
             if (HEADER.matcher(line).matches()) {
                 expectTotals = true;

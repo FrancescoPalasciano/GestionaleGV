@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { api } from '../services/api.js'
 import RevenueChart from './RevenueChart.jsx'
+import useLiveRefresh from '../hooks/useLiveRefresh.js'
 
 export default function DashboardView({ t, onNavigateToGv }) {
   const [timeFilter, setTimeFilter] = useState('today')
@@ -51,20 +52,27 @@ export default function DashboardView({ t, onNavigateToGv }) {
   ]
 
   // Recupero dati reali dal database backend
+  // Cambiando filtro in fretta vale solo la risposta dell'ultima richiesta
+  const requestRef = useRef(0)
   const fetchStats = useCallback(async (period, showLoader = true) => {
+    const requestId = ++requestRef.current
     if (showLoader) setIsLoading(true)
     else setIsRefreshing(true)
     setError(null)
 
     try {
       const data = await api.dashboard.getStats(period)
+      if (requestId !== requestRef.current) return
       setStats(data)
     } catch (err) {
+      if (requestId !== requestRef.current) return
       console.error('Errore caricamento statistiche dashboard:', err)
       setError('Impossibile caricare i dati della dashboard. Verifica la connessione al server.')
     } finally {
-      setIsLoading(false)
-      setIsRefreshing(false)
+      if (requestId === requestRef.current) {
+        setIsLoading(false)
+        setIsRefreshing(false)
+      }
     }
   }, [])
 
@@ -72,22 +80,8 @@ export default function DashboardView({ t, onNavigateToGv }) {
     fetchStats(timeFilter, true)
   }, [timeFilter, fetchStats])
 
-  // Polling automatico ogni 20 secondi per sincronizzare nuove vendite/vincite
-  useEffect(() => {
-    const interval = setInterval(() => {
-      if (!document.hidden) fetchStats(timeFilter, false)
-    }, 20000)
-
-    const handleFocus = () => {
-      fetchStats(timeFilter, false)
-    }
-    window.addEventListener('focus', handleFocus)
-
-    return () => {
-      clearInterval(interval)
-      window.removeEventListener('focus', handleFocus)
-    }
-  }, [timeFilter, fetchStats])
+  // Aggiornamento automatico ogni 20 secondi e al ritorno sulla pagina
+  useLiveRefresh(() => fetchStats(timeFilter, false), 20000)
 
   // Sottotitolo contestuale in base al filtro
   const headerSubtitle = useMemo(() => {

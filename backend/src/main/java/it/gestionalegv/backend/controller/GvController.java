@@ -4,6 +4,7 @@ import it.gestionalegv.backend.dto.*;
 import it.gestionalegv.backend.security.SecurityUtils;
 import it.gestionalegv.backend.exception.InvoiceParseException;
 import it.gestionalegv.backend.service.GvService;
+import it.gestionalegv.backend.service.IdempotencyService;
 import it.gestionalegv.backend.service.LottomaticaInvoiceParser;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
@@ -21,6 +22,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 /**
  * Controller REST per tutte le operazioni relative ai Gratta e Vinci.
@@ -33,11 +35,25 @@ public class GvController {
     private final GvService gvService;
     private final SecurityUtils securityUtils;
     private final LottomaticaInvoiceParser invoiceParser;
+    private final IdempotencyService idempotencyService;
 
-    public GvController(GvService gvService, SecurityUtils securityUtils, LottomaticaInvoiceParser invoiceParser) {
+    // Identifica l'operazione: se il client la reinvia (risposta persa, rete instabile) non viene registrata due volte
+    private static final String IDEMPOTENCY_HEADER = "Idempotency-Key";
+
+    public GvController(GvService gvService, SecurityUtils securityUtils, LottomaticaInvoiceParser invoiceParser,
+                        IdempotencyService idempotencyService) {
         this.gvService = gvService;
         this.securityUtils = securityUtils;
         this.invoiceParser = invoiceParser;
+        this.idempotencyService = idempotencyService;
+    }
+
+    private ResponseEntity<?> once(Long tabacchinoId, String key, HttpStatus status, Supplier<?> operation) {
+        IdempotencyService.Outcome<?> outcome = idempotencyService.runOnce(tabacchinoId, key, operation);
+        if (outcome.alreadyApplied()) {
+            return ResponseEntity.ok(Map.of("status", "already_applied"));
+        }
+        return ResponseEntity.status(status).body(outcome.result() != null ? outcome.result() : Map.of("status", "updated"));
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -82,9 +98,11 @@ public class GvController {
     }
 
     @PostMapping("/sales/transaction")
-    public ResponseEntity<GvSaleDTO> updateSaleAndLog(@Valid @RequestBody GvSaleTransactionRequest request) {
+    public ResponseEntity<?> updateSaleAndLog(
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
+            @Valid @RequestBody GvSaleTransactionRequest request) {
         Long tabacchinoId = securityUtils.getCurrentTabacchinoId();
-        return ResponseEntity.ok(gvService.updateSaleAndLog(tabacchinoId, request));
+        return once(tabacchinoId, key, HttpStatus.OK, () -> gvService.updateSaleAndLog(tabacchinoId, request));
     }
 
     @PostMapping("/sales/reset")
@@ -112,10 +130,11 @@ public class GvController {
     }
 
     @PostMapping("/winnings/transaction")
-    public ResponseEntity<GvWinningDTO> addWinningAndLog(@Valid @RequestBody GvWinningCreateRequest request) {
+    public ResponseEntity<?> addWinningAndLog(
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
+            @Valid @RequestBody GvWinningCreateRequest request) {
         Long tabacchinoId = securityUtils.getCurrentTabacchinoId();
-        GvWinningDTO created = gvService.addWinningWithLog(tabacchinoId, request);
-        return ResponseEntity.status(HttpStatus.CREATED).body(created);
+        return once(tabacchinoId, key, HttpStatus.CREATED, () -> gvService.addWinningWithLog(tabacchinoId, request));
     }
 
     @DeleteMapping("/winnings/{id}")
@@ -167,16 +186,20 @@ public class GvController {
     }
 
     @PostMapping("/purchases/stecca")
-    public ResponseEntity<?> updateStecca(@Valid @RequestBody GvSaleUpdateRequest request) {
+    public ResponseEntity<?> updateStecca(
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
+            @Valid @RequestBody GvSaleUpdateRequest request) {
         Long tabacchinoId = securityUtils.getCurrentTabacchinoId();
-        GvPurchaseDTO result = gvService.addSteccaPurchase(tabacchinoId, request.getPrice(), request.getDelta());
-        return ResponseEntity.ok(result != null ? result : Map.of("status", "updated"));
+        return once(tabacchinoId, key, HttpStatus.OK,
+                () -> gvService.addSteccaPurchase(tabacchinoId, request.getPrice(), request.getDelta()));
     }
 
     @PostMapping("/purchases/singles")
-    public ResponseEntity<GvPurchaseDTO> addSinglesPurchase(@Valid @RequestBody GvSinglesPurchaseRequest request) {
+    public ResponseEntity<?> addSinglesPurchase(
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
+            @Valid @RequestBody GvSinglesPurchaseRequest request) {
         Long tabacchinoId = securityUtils.getCurrentTabacchinoId();
-        return ResponseEntity.status(HttpStatus.CREATED).body(gvService.addSinglesPurchase(tabacchinoId, request));
+        return once(tabacchinoId, key, HttpStatus.CREATED, () -> gvService.addSinglesPurchase(tabacchinoId, request));
     }
 
     @PostMapping(value = "/purchases/invoice/preview", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -191,9 +214,11 @@ public class GvController {
     }
 
     @PostMapping("/purchases/invoice/import")
-    public ResponseEntity<List<GvPurchaseDTO>> importInvoice(@Valid @RequestBody GvInvoiceImportRequest request) {
+    public ResponseEntity<?> importInvoice(
+            @RequestHeader(value = IDEMPOTENCY_HEADER, required = false) String key,
+            @Valid @RequestBody GvInvoiceImportRequest request) {
         Long tabacchinoId = securityUtils.getCurrentTabacchinoId();
-        return ResponseEntity.status(HttpStatus.CREATED).body(gvService.importInvoice(tabacchinoId, request));
+        return once(tabacchinoId, key, HttpStatus.CREATED, () -> gvService.importInvoice(tabacchinoId, request));
     }
 
     @DeleteMapping("/purchases/{id}")

@@ -94,8 +94,9 @@ public class SecurityConfig {
         config.setAllowedOriginPatterns(List.of(
                 "http://localhost:*",
                 "http://127.0.0.1:*",
-                "http://*.sslip.io",
-                "https://*.sslip.io",
+                // Solo i sottodomini del nostro server: *.sslip.io da solo accetterebbe quelli di chiunque
+                "http://*.51.38.98.213.sslip.io",
+                "https://*.51.38.98.213.sslip.io",
                 "https://tabacchipro.it",
                 "https://www.tabacchipro.it"
         ));

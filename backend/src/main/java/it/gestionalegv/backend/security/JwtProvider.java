@@ -27,7 +27,13 @@ public class JwtProvider {
     private final long expirationMs;
 
     public JwtProvider(JwtProperties props) {
-        this.key = Keys.hmacShaKeyFor(props.getJwtSecret().getBytes(StandardCharsets.UTF_8));
+        String secret = props.getJwtSecret();
+        // Il valore di esempio è pubblico nel repository: chiunque potrebbe firmare un token valido
+        if (secret == null || secret.isBlank() || secret.startsWith("cambia-questa-chiave")) {
+            throw new IllegalStateException("JWT_SECRET mancante o lasciato al valore di esempio: "
+                    + "imposta una stringa casuale di almeno 64 caratteri (es. openssl rand -base64 64)");
+        }
+        this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
         this.expirationMs = props.getJwtExpirationMs();
     }
 

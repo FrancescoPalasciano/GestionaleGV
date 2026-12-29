@@ -22,6 +22,8 @@ spring:
 
 server:
   port: 8080
+  # Dietro al reverse proxy: usa X-Forwarded-* (solo da proxy interni) per ricavare IP reale e https
+  forward-headers-strategy: native
 
 app:
   security:

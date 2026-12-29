@@ -1,5 +1,7 @@
 package it.gestionalegv.backend.dto;
 
+import jakarta.validation.constraints.Size;
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.NotNull;
 
@@ -10,11 +12,14 @@ public class GvPurchaseCreateRequest {
 
     @NotNull(message = "L'importo dell'acquisto è obbligatorio")
     @DecimalMin(value = "0.01", message = "L'importo deve essere maggiore di zero")
+    @Digits(integer = 8, fraction = 2, message = "Importo non valido: massimo due decimali")
     private BigDecimal amount;
 
     private Integer packsCount;
     private BigDecimal price;
+    @Size(max = 100, message = "Il fornitore può contenere al massimo 100 caratteri")
     private String supplier;
+    @Size(max = 255, message = "La descrizione può contenere al massimo 255 caratteri")
     private String description;
     private LocalDate purchaseDate;
 

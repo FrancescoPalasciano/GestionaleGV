@@ -18,7 +18,13 @@ Il database non viene eseguito localmente: il backend usa PostgreSQL ospitato su
 
 3. Per fermarlo, premi `Ctrl+C`; per rimuovere i container esegui `docker compose down`.
 
-Le modifiche a frontend e backend vengono montate nei container; Vite e Spring Boot le rilevano normalmente durante lo sviluppo. Le dipendenze npm e Maven restano in volumi Docker, senza sporcare il progetto locale.
+In locale `docker compose up` aggiunge `docker-compose.override.yml`, che monta il codice del frontend e avvia il server di sviluppo di Vite, raggiungibile solo dal proprio computer. Dopo una modifica al backend serve `docker compose up --build`.
+
+## Pubblicazione
+
+`docker-compose.yml` da solo (`docker compose -f docker-compose.yml up --build`, oppure Coolify) compila il frontend e serve soltanto i file finali. Non esporre mai in rete il server di sviluppo (`npm run dev`): dà accesso ai file del container.
+
+`JWT_SECRET` deve essere una stringa casuale, ad esempio `openssl rand -base64 64 | tr -d '\n'`: con il valore di esempio il backend non parte. Cambiandola, tutti gli utenti devono accedere di nuovo.
 
 ## Dipendenze backend
 

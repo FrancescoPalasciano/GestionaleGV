@@ -1,5 +1,6 @@
 package it.gestionalegv.backend.dto;
 
+import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.DecimalMin;
@@ -22,6 +23,7 @@ public class GvTransactionLogCreateRequest {
 
     @NotNull(message = "L'importo è obbligatorio")
     @DecimalMin(value = "0.01", message = "L'importo deve essere maggiore di zero")
+    @Digits(integer = 8, fraction = 2, message = "Importo non valido: massimo due decimali")
     private BigDecimal amount;
 
     @Size(max = 100, message = "La fascia può contenere al massimo 100 caratteri")

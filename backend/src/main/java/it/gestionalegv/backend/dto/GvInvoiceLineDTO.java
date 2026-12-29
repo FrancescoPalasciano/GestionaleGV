@@ -1,5 +1,8 @@
 package it.gestionalegv.backend.dto;
 
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Digits;
+import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -15,6 +18,8 @@ public class GvInvoiceLineDTO {
 
     @NotNull(message = "Il prezzo del biglietto è obbligatorio")
     @DecimalMin(value = "0.01", message = "Il prezzo deve essere maggiore di zero")
+    @DecimalMax(value = "1000", message = "Il prezzo è troppo alto")
+    @Digits(integer = 4, fraction = 2, message = "Il prezzo può avere al massimo due decimali")
     private BigDecimal price;
 
     @NotBlank(message = "Il nome del gioco è obbligatorio")
@@ -23,14 +28,17 @@ public class GvInvoiceLineDTO {
 
     @NotNull(message = "Il numero di pacchi è obbligatorio")
     @Min(value = 1, message = "Il numero di pacchi deve essere almeno 1")
+    @Max(value = 10000, message = "Numero di pacchi troppo alto")
     private Integer packs;
 
     @NotNull(message = "Il numero di biglietti è obbligatorio")
     @Min(value = 1, message = "Il numero di biglietti deve essere almeno 1")
+    @Max(value = 1000000, message = "Numero di biglietti troppo alto")
     private Integer tickets;
 
     @NotNull(message = "L'importo è obbligatorio")
     @DecimalMin(value = "0.01", message = "L'importo deve essere maggiore di zero")
+    @Digits(integer = 8, fraction = 2, message = "Importo non valido: massimo due decimali")
     private BigDecimal amount;
 
     public GvInvoiceLineDTO() {
