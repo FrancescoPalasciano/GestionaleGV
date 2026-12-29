@@ -1,6 +1,20 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
-import { api } from '../services/api.js'
+import { api, OUTBOX_SYNCED_EVENT } from '../services/api.js'
 import useOverlayFocus from '../hooks/useOverlayFocus.js'
+import useLiveRefresh from '../hooks/useLiveRefresh.js'
+
+const QUEUED_MESSAGE = 'Connessione instabile: l’operazione è in attesa e verrà inviata da sola. Non reinserirla.'
+
+// Messaggio per un salvataggio non riuscito: in coda (parte da solo) oppure da rifare
+const saveErrorMessage = (err, fallback) => {
+  if (err.queued) return QUEUED_MESSAGE
+  return err.isNetworkError ? `${fallback}: connessione assente` : `${fallback}: ${err.message}`
+}
+
+const formatToday = () => {
+  const str = new Date().toLocaleDateString('it-IT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+  return str.charAt(0).toUpperCase() + str.slice(1)
+}
 
 const formatEuro = (value) => Number(value || 0).toLocaleString('it-IT', {
   style: 'currency',
@@ -166,7 +180,9 @@ export default function GrattaEVinciView({ t, user }) {
   const pendingSalesDeltaRef = useRef({})
   const debounceTimerRef = useRef(null)
   const lastMutationTimeRef = useRef(0)
-  const isMutating = useRef(false)
+  // Numero di salvataggi in corso: con più salvataggi sovrapposti i dati si ricaricano solo dopo l'ultimo
+  const isMutating = useRef(0)
+  const loadSeqRef = useRef(0)
 
   // Switch tabella: 'sales' (Vendite di oggi) | 'purchases' (Acquistati a stecche)
   const [activeTableTab, setActiveTableTab] = useState('sales')
@@ -207,12 +223,8 @@ export default function GrattaEVinciView({ t, user }) {
   const [historyLog, setHistoryLog] = useState([])
 
   // Data odierna formattata in italiano
-  const todayFormatted = useMemo(() => {
-    const d = new Date()
-    const options = { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }
-    const str = d.toLocaleDateString('it-IT', options)
-    return str.charAt(0).toUpperCase() + str.slice(1)
-  }, [])
+  // (ricalcolata a ogni aggiornamento: l'app può restare aperta oltre la mezzanotte)
+  const todayFormatted = formatToday()
 
   // Filtro per la visualizzazione compatta (ultime 5)
   const [historyFilter, setHistoryFilter] = useState('gv_only') // 'gv_only' | 'all' | 'wins'
@@ -251,6 +263,7 @@ export default function GrattaEVinciView({ t, user }) {
   const [winTier, setWinTier] = useState('€10')
   const [winCustomTime, setWinCustomTime] = useState('')
   const [winError, setWinError] = useState('')
+  const [isSavingWin, setIsSavingWin] = useState(false)
 
   // State per inserimento totale fine giornata
   const [dailyTotalAmount, setDailyTotalAmount] = useState('')
@@ -275,6 +288,7 @@ export default function GrattaEVinciView({ t, user }) {
     }
 
     const fetchStartTime = Date.now()
+    const seq = ++loadSeqRef.current
 
     try {
       if (!isSilent) setSyncStatus('syncing')
@@ -289,7 +303,9 @@ export default function GrattaEVinciView({ t, user }) {
       ])
 
       // Se durante il fetch è iniziata un'azione dell'utente, scarta i dati obsoleti senza toccare lo stato locale
+      // (o se nel frattempo è partita una lettura più recente)
       const mutationHappenedDuringFetch =
+        seq !== loadSeqRef.current ||
         isMutating.current ||
         Object.values(pendingSalesDeltaRef.current || {}).some((d) => d !== 0) ||
         lastMutationTimeRef.current > fetchStartTime
@@ -360,18 +376,26 @@ export default function GrattaEVinciView({ t, user }) {
   // Caricamento iniziale e polling automatico ogni 15s per sincronizzazione multi-dispositivo
   useEffect(() => {
     loadDataFromDb(false)
-
-    const intervalId = setInterval(() => {
-      if (!document.hidden) loadDataFromDb(true)
-    }, 15000)
-
-    return () => {
-      clearInterval(intervalId)
-      if (debounceTimerRef.current) {
-        clearTimeout(debounceTimerRef.current)
-      }
-    }
   }, [loadDataFromDb])
+  useLiveRefresh(() => loadDataFromDb(true), 15000)
+
+  // Operazioni in coda inviate: l'avviso "in attesa" non serve più
+  useEffect(() => {
+    const clearQueuedMessage = () => setPurchaseError((prev) => (prev === QUEUED_MESSAGE ? '' : prev))
+    window.addEventListener(OUTBOX_SYNCED_EVENT, clearQueuedMessage)
+    return () => window.removeEventListener(OUTBOX_SYNCED_EVENT, clearQueuedMessage)
+  }, [])
+
+  // Uscendo dalla vista o chiudendo la pagina, i tocchi degli ultimi 300 ms si inviano subito invece di perderli
+  const sendPendingSalesRef = useRef(null)
+  useEffect(() => {
+    const sendNow = () => sendPendingSalesRef.current?.({ keepalive: true })
+    window.addEventListener('pagehide', sendNow)
+    return () => {
+      window.removeEventListener('pagehide', sendNow)
+      sendNow()
+    }
+  }, [])
 
   // Reset delle vendite del giorno seguente con conferma — database-first con rollback
   const handleConfirmResetSales = async () => {
@@ -389,7 +413,7 @@ export default function GrattaEVinciView({ t, user }) {
     })
     setSalesByPrice(zeroed)
 
-    isMutating.current = true
+    isMutating.current += 1
     lastMutationTimeRef.current = Date.now()
     try {
       await api.gv.resetSalesToday()
@@ -399,13 +423,45 @@ export default function GrattaEVinciView({ t, user }) {
       setSyncStatus('offline')
       // Rollback allo stato precedente
       setSalesByPrice(prevSales)
+      setPurchaseError(saveErrorMessage(err, 'Vendite non azzerate'))
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = Date.now()
       setShowResetConfirmModal(false)
       loadDataFromDb(true, true)
     }
   }
+
+  // Invia al database le vendite accumulate, una richiesta per fascia di prezzo
+  const sendPendingSales = async (options) => {
+    clearTimeout(debounceTimerRef.current)
+    const entries = Object.entries(pendingSalesDeltaRef.current).filter(([, d]) => d !== 0)
+    pendingSalesDeltaRef.current = {}
+    if (entries.length === 0) return
+
+    isMutating.current += 1
+    lastMutationTimeRef.current = Date.now()
+    const now = new Date()
+    const sendTime = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
+    // allSettled: si attendono tutte, così la ricarica successiva non legge dati a metà
+    const results = await Promise.allSettled(
+      entries.map(([price, delta]) => api.gv.updateSaleAndLog(Number(price), delta, sendTime, options)),
+    )
+    const failed = results.find((r) => r.status === 'rejected')
+    if (failed) {
+      console.warn('Errore salvataggio vendite nel DB:', failed.reason)
+      setSyncStatus('offline')
+      setPurchaseError(saveErrorMessage(failed.reason, 'Vendita non salvata'))
+    } else {
+      setSyncStatus('synced')
+    }
+    isMutating.current -= 1
+    lastMutationTimeRef.current = Date.now()
+    if (!options) loadDataFromDb(true, true)
+  }
+  useEffect(() => {
+    sendPendingSalesRef.current = sendPendingSales
+  })
 
   // Modifica vendite con scaglioni (+1, +5, -1) — database-first con optimistic update immediato e debouncing batch anti-flicker
   const handleUpdateCount = (price, delta) => {
@@ -444,37 +500,7 @@ export default function GrattaEVinciView({ t, user }) {
     }
 
     // 5. Invia al database in modalità batch una volta terminata la sequenza di click (300ms idle)
-    debounceTimerRef.current = setTimeout(async () => {
-      const deltasToSend = { ...pendingSalesDeltaRef.current }
-      pendingSalesDeltaRef.current = {} // Reset accumulatore
-
-      const entries = Object.entries(deltasToSend).filter(([_, d]) => d !== 0)
-      if (entries.length === 0) return
-
-      isMutating.current = true
-      lastMutationTimeRef.current = Date.now()
-
-      try {
-        const promises = entries.map(([pStr, d]) => {
-          const pNum = Number(pStr)
-          const absQty = Math.abs(d)
-          const nowSend = new Date()
-          const sendTime = `${String(nowSend.getHours()).padStart(2, '0')}:${String(nowSend.getMinutes()).padStart(2, '0')}`
-
-          return api.gv.updateSaleAndLog(pNum, d, sendTime)
-        })
-
-        await Promise.all(promises)
-        setSyncStatus('synced')
-      } catch (err) {
-        console.warn('Errore salvataggio vendite batch nel DB:', err)
-        setSyncStatus('offline')
-      } finally {
-        isMutating.current = false
-        lastMutationTimeRef.current = Date.now()
-        loadDataFromDb(true, true)
-      }
-    }, 300)
+    debounceTimerRef.current = setTimeout(sendPendingSales, 300)
   }
 
   // Aggiungi una nuova fascia di prezzo — database-first con rollback
@@ -503,7 +529,7 @@ export default function GrattaEVinciView({ t, user }) {
     }))
     setNewPriceInput('')
 
-    isMutating.current = true
+    isMutating.current += 1
     lastMutationTimeRef.current = Date.now()
     try {
       await api.gv.addPriceTier(priceNum)
@@ -516,7 +542,7 @@ export default function GrattaEVinciView({ t, user }) {
       setSalesByPrice(prevSales)
       setPriceError('Errore durante il salvataggio della fascia nel database')
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = Date.now()
       loadDataFromDb(true, true)
     }
@@ -534,7 +560,7 @@ export default function GrattaEVinciView({ t, user }) {
     // Optimistic update
     setPriceTiers((prev) => prev.filter((p) => p !== priceToRemove))
 
-    isMutating.current = true
+    isMutating.current += 1
     lastMutationTimeRef.current = Date.now()
     try {
       await api.gv.removePriceTier(priceToRemove)
@@ -546,13 +572,43 @@ export default function GrattaEVinciView({ t, user }) {
       setPriceTiers(prevTiers)
       setPriceError('Errore durante la rimozione della fascia nel database')
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = Date.now()
       loadDataFromDb(true, true)
     }
   }
 
-  // Registra nuova vincita singola — database-first con rollback
+  // Salva una vincita: la finestra si chiude solo a salvataggio confermato (o in coda), altrimenti
+  // resta aperta con l'importo inserito e il motivo dell'errore
+  const saveWinning = async (data, clearForm) => {
+    if (isSavingWin) return
+    setIsSavingWin(true)
+    isMutating.current += 1
+    lastMutationTimeRef.current = Date.now()
+    try {
+      await api.gv.addWinningAndLog(data)
+      setSyncStatus('synced')
+      clearForm()
+      setShowWinModal(false)
+    } catch (err) {
+      console.warn('Errore salvataggio vincita nel DB:', err)
+      setSyncStatus('offline')
+      if (err.queued) {
+        clearForm()
+        setShowWinModal(false)
+        setPurchaseError(QUEUED_MESSAGE)
+      } else {
+        setWinError(saveErrorMessage(err, 'Vincita non salvata'))
+      }
+    } finally {
+      isMutating.current -= 1
+      lastMutationTimeRef.current = Date.now()
+      setIsSavingWin(false)
+      loadDataFromDb(true, true)
+    }
+  }
+
+  // Registra nuova vincita singola
   const handleAddSingleWinning = async (e) => {
     e.preventDefault()
     setWinError('')
@@ -566,55 +622,18 @@ export default function GrattaEVinciView({ t, user }) {
     const timeFormatted = winCustomTime.trim() || 
       `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 
-    const prevWinnings = [...winnings]
-    const prevHistory = [...historyLog]
-
-    // Optimistic update
-    const newWin = {
-      id: `w-${Date.now()}`,
-      time: timeFormatted,
+    await saveWinning({
       amount: amountNum,
       tier: winTier,
       type: 'single',
-    }
-    const newHistoryWin = {
-      id: `h-w-${Date.now()}`,
-      time: timeFormatted,
-      type: 'win',
-      amount: amountNum,
-      tier: winTier,
-      label: `Vincita · Biglietto ${winTier}`,
-    }
-    setWinnings((prev) => [newWin, ...prev])
-    setHistoryLog((prev) => [newHistoryWin, ...prev])
-    setWinAmount('')
-    setShowWinModal(false)
-
-    isMutating.current = true
-    lastMutationTimeRef.current = Date.now()
-    try {
-      await api.gv.addWinningAndLog({
-          amount: amountNum,
-          tier: winTier,
-          type: 'single',
-          timeRecorded: timeFormatted,
-        })
-      setSyncStatus('synced')
-    } catch (err) {
-      console.warn('Errore salvataggio vincita nel DB:', err)
-      setSyncStatus('offline')
-      // Rollback allo stato precedente
-      setWinnings(prevWinnings)
-      setHistoryLog(prevHistory)
-      setWinError('Errore durante il salvataggio della vincita nel database')
-    } finally {
-      isMutating.current = false
-      lastMutationTimeRef.current = Date.now()
-      loadDataFromDb(true, true)
-    }
+      timeRecorded: timeFormatted,
+    }, () => {
+      setWinAmount('')
+      setWinCustomTime('')
+    })
   }
 
-  // Registra totale vincite a fine giornata (chiusura) — database-first con rollback
+  // Registra totale vincite a fine giornata (chiusura)
   const handleAddDailyTotalWinning = async (e) => {
     e.preventDefault()
     setWinError('')
@@ -627,58 +646,15 @@ export default function GrattaEVinciView({ t, user }) {
     const now = new Date()
     const timeFormatted = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`
 
-    const prevWinnings = [...winnings]
-    const prevHistory = [...historyLog]
-
-    // Optimistic update
-    const closingEntry = {
-      id: `w-closing-${Date.now()}`,
-      time: timeFormatted,
+    const note = dailyTotalNote.trim() || 'Chiusura terminale'
+    await saveWinning({
       amount: amountNum,
-      tier: dailyTotalNote.trim() || 'Chiusura terminale',
+      tier: note,
       type: 'closing',
-    }
-    const closingHistoryItem = {
-      id: `h-closing-${Date.now()}`,
-      time: timeFormatted,
-      type: 'closing',
-      amount: amountNum,
-      label: 'Chiusura serale terminale',
-      tier: dailyTotalNote.trim() || 'Chiusura terminale',
-    }
-    if (dailyTotalMode === 'replace') {
-      setWinnings([closingEntry])
-    } else {
-      setWinnings((prev) => [closingEntry, ...prev])
-    }
-    setHistoryLog((prev) => [closingHistoryItem, ...prev])
-    setDailyTotalAmount('')
-    setShowWinModal(false)
-
-    isMutating.current = true
-    lastMutationTimeRef.current = Date.now()
-    try {
-      await api.gv.addWinningAndLog({
-          amount: amountNum,
-          tier: dailyTotalNote.trim() || 'Chiusura terminale',
-          type: 'closing',
-          mode: dailyTotalMode,
-          timeRecorded: timeFormatted,
-          note: dailyTotalNote.trim() || 'Chiusura terminale',
-        })
-      setSyncStatus('synced')
-    } catch (err) {
-      console.warn('Errore salvataggio chiusura serale nel DB:', err)
-      setSyncStatus('offline')
-      // Rollback allo stato precedente
-      setWinnings(prevWinnings)
-      setHistoryLog(prevHistory)
-      setWinError('Errore durante il salvataggio della chiusura nel database')
-    } finally {
-      isMutating.current = false
-      lastMutationTimeRef.current = Date.now()
-      loadDataFromDb(true, true)
-    }
+      mode: dailyTotalMode,
+      timeRecorded: timeFormatted,
+      note,
+    }, () => setDailyTotalAmount(''))
   }
 
   // Rimuovi voce dallo storico odierno — database-first con rollback (supporta eliminazione multipla se aggregata)
@@ -698,7 +674,7 @@ export default function GrattaEVinciView({ t, user }) {
     )
 
     if (validDbIds.length > 0) {
-      isMutating.current = true
+      isMutating.current += 1
       lastMutationTimeRef.current = Date.now()
       try {
         await Promise.all(validDbIds.map((dbId) => api.gv.deleteTransaction(dbId)))
@@ -707,8 +683,9 @@ export default function GrattaEVinciView({ t, user }) {
         // Rollback allo stato precedente
         setHistoryLog(prevHistory)
         setWinnings(prevWinnings)
+        setPurchaseError(saveErrorMessage(err, 'Movimento non annullato'))
       } finally {
-        isMutating.current = false
+        isMutating.current -= 1
         lastMutationTimeRef.current = Date.now()
         loadDataFromDb(true, true)
       }
@@ -740,7 +717,7 @@ export default function GrattaEVinciView({ t, user }) {
     setPurchaseError('')
     setPurchaseSuccess('')
 
-    isMutating.current = true
+    isMutating.current += 1
     lastMutationTimeRef.current = Date.now()
     try {
       // 2. Chiama l'endpoint per salvare immediatamente la stecca nel database
@@ -758,12 +735,12 @@ export default function GrattaEVinciView({ t, user }) {
       setTimeout(() => setPurchaseSuccess(''), 4500)
     } catch (err) {
       console.error('Errore registrazione stecca:', err)
-      setPurchaseError(err.message || 'Errore durante la registrazione della stecca nel database')
+      setPurchaseError(saveErrorMessage(err, 'Stecca non registrata'))
       setSyncStatus('offline')
       // Rollback allo stato precedente
       setSteccheCounts(prevCounts)
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = Date.now()
       loadDataFromDb(true, true)
     }
@@ -840,7 +817,7 @@ export default function GrattaEVinciView({ t, user }) {
     if (!invoicePreview || isImportingInvoice) return
     setIsImportingInvoice(true)
     setPurchaseError('')
-    isMutating.current = true
+    isMutating.current += 1
     try {
       await api.gv.importInvoice({
         orderNumber: invoicePreview.orderNumber,
@@ -852,9 +829,11 @@ export default function GrattaEVinciView({ t, user }) {
       setTimeout(() => setPurchaseSuccess(''), 5000)
       setInvoicePreview(null)
     } catch (err) {
-      setPurchaseError(err.message || 'Errore durante il caricamento della fattura')
+      setPurchaseError(saveErrorMessage(err, 'Fattura non caricata'))
+      // In coda parte da sola: lasciando aperta la conferma verrebbe caricata due volte
+      if (err.queued) setInvoicePreview(null)
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = 0
       setIsImportingInvoice(false)
       // Ricarica anche le fasce: l'import crea quelle mancanti (es. € 0,50)
@@ -878,16 +857,17 @@ export default function GrattaEVinciView({ t, user }) {
     const { price, date } = singlesForm
     setIsSavingSingles(true)
     setPurchaseError('')
-    isMutating.current = true
+    isMutating.current += 1
     try {
       await api.gv.addSingles({ price, tickets: singlesTickets, purchaseDate: date })
       setPurchaseSuccess(`Caricati ${singlesTickets} ${singlesTickets === 1 ? 'biglietto singolo' : 'biglietti singoli'} da € ${Number(price).toFixed(2).replace('.', ',')} (${formatEuro(price * singlesTickets)}).`)
       setTimeout(() => setPurchaseSuccess(''), 4500)
       setSinglesForm(null)
     } catch (err) {
-      setPurchaseError(err.message || 'Errore durante il caricamento dei biglietti singoli')
+      setPurchaseError(saveErrorMessage(err, 'Biglietti non caricati'))
+      if (err.queued) setSinglesForm(null)
     } finally {
-      isMutating.current = false
+      isMutating.current -= 1
       lastMutationTimeRef.current = 0
       setIsSavingSingles(false)
       loadDataFromDb(true, true)
@@ -2149,6 +2129,8 @@ export default function GrattaEVinciView({ t, user }) {
                     id="win-time-input"
                     type="text"
                     placeholder="es. 11:30 (vuoto = orario attuale)"
+                    pattern="([01][0-9]|2[0-3]):[0-5][0-9]"
+                    title="Orario nel formato HH:MM, ad esempio 09:30"
                     className="gv-modal-input"
                     value={winCustomTime}
                     onChange={(e) => setWinCustomTime(e.target.value)}
@@ -2165,8 +2147,8 @@ export default function GrattaEVinciView({ t, user }) {
                   >
                     Annulla
                   </button>
-                  <button type="submit" className="gv-btn-primary">
-                    Conferma Singola Vincita
+                  <button type="submit" className="gv-btn-primary" disabled={isSavingWin}>
+                    {isSavingWin ? 'Salvataggio…' : 'Conferma Singola Vincita'}
                   </button>
                 </div>
               </form>
@@ -2256,8 +2238,8 @@ export default function GrattaEVinciView({ t, user }) {
                   >
                     Annulla
                   </button>
-                  <button type="submit" className="gv-btn-primary">
-                    Salva Chiusura Giornaliera
+                  <button type="submit" className="gv-btn-primary" disabled={isSavingWin}>
+                    {isSavingWin ? 'Salvataggio…' : 'Salva Chiusura Giornaliera'}
                   </button>
                 </div>
               </form>

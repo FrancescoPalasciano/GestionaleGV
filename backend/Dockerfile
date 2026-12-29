@@ -21,6 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl wget && rm
 # Copia il JAR compilato dalla fase di build
 COPY --from=build /workspace/target/*.jar /app/app.jar
 
+# Il processo non gira come root
+USER 10001
+
 EXPOSE 8080
 
 HEALTHCHECK --interval=20s --timeout=5s --start-period=40s --retries=3 \

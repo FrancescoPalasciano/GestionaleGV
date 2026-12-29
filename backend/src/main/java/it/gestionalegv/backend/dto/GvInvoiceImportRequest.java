@@ -1,5 +1,6 @@
 package it.gestionalegv.backend.dto;
 
+import jakarta.validation.constraints.Size;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Pattern;
@@ -20,6 +21,7 @@ public class GvInvoiceImportRequest {
 
     @Valid
     @NotEmpty(message = "La fattura non contiene stecche da caricare")
+    @Size(max = 200, message = "La fattura contiene troppe righe")
     private List<GvInvoiceLineDTO> lines = new ArrayList<>();
 
     public String getOrderNumber() {

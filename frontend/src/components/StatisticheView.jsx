@@ -1,6 +1,12 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react'
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { api } from '../services/api.js'
 import RevenueChart from './RevenueChart.jsx'
+import useLiveRefresh from '../hooks/useLiveRefresh.js'
+
+// I testi inseriti dall'utente finiscono nell'HTML del prospetto di stampa: vanno neutralizzati
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+}
 
 // Formattazione valuta italiana standard
 function formatEuro(val) {
@@ -74,46 +80,62 @@ export default function StatisticheView({ t, user }) {
 
 
   // Caricamento dati dal backend
+  // Cambiando periodo in fretta vale solo la risposta dell'ultima richiesta
+  const requestRef = useRef(0)
+  const todayRef = useRef(toLocalIso(new Date()))
   const fetchStatistics = useCallback(async () => {
+    const requestId = ++requestRef.current
     setIsLoading(true)
     setError('')
     try {
       const data = await api.gv.getStatistics(period, refDate)
+      if (requestId !== requestRef.current) return
       setStats(data)
     } catch (err) {
+      if (requestId !== requestRef.current) return
       console.error('Errore caricamento statistiche:', err)
       setError(err.message || 'Impossibile caricare le statistiche dal server.')
     } finally {
-      setIsLoading(false)
+      if (requestId === requestRef.current) setIsLoading(false)
     }
   }, [period, refDate])
 
-  // Fetch silenzioso per polling multi-dispositivo (non mostra loading, non sovrascrive errori)
-  const fetchStatisticsSilent = useCallback(async () => {
+  // Aggiornamento silenzioso: niente indicatore di caricamento e gli errori non coprono i dati già a video
+  const fetchStatisticsSilent = async () => {
+    // Pagina rimasta aperta oltre la mezzanotte su "oggi": si passa al nuovo giorno
+    const today = toLocalIso(new Date())
+    if (today !== todayRef.current) {
+      const wasToday = refDate === todayRef.current
+      todayRef.current = today
+      if (wasToday) {
+        setRefDate(today)
+        return
+      }
+    }
+    // I periodi passati non cambiano
+    if (!periodContainsToday(period, refDate)) return
+    const requestId = ++requestRef.current
     try {
       const data = await api.gv.getStatistics(period, refDate)
-      setStats(data)
+      if (requestId === requestRef.current) setStats(data)
     } catch (err) {
-      // Silenzioso: non sovrascrivere l'interfaccia con errori di polling
+      console.warn('Aggiornamento statistiche non riuscito:', err)
     }
-  }, [period, refDate])
+  }
 
-  // Caricamento iniziale e polling ogni 30s, solo se il periodo è quello in corso (i periodi passati non cambiano)
   useEffect(() => {
     fetchStatistics()
-    if (!periodContainsToday(period, refDate)) return undefined
-
-    const intervalId = setInterval(() => {
-      if (!document.hidden) fetchStatisticsSilent()
-    }, 30000)
-
-    return () => clearInterval(intervalId)
-  }, [fetchStatistics, fetchStatisticsSilent, period, refDate])
+  }, [fetchStatistics])
+  useLiveRefresh(fetchStatisticsSilent, 30000)
 
   // Navigazione temporale (Giorno / Settimana / Mese / Anno precedente e successivo)
   const handleNavigate = (delta) => {
     const parts = refDate.split('-').map(Number)
     const current = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0)
+    const keepDayInMonth = () => {
+      // Dal 31 gennaio, "mese dopo" è febbraio e non marzo
+      if (current.getDate() !== parts[2]) current.setDate(0)
+    }
 
     if (period === 'day') {
       current.setDate(current.getDate() + delta)
@@ -121,8 +143,10 @@ export default function StatisticheView({ t, user }) {
       current.setDate(current.getDate() + delta * 7)
     } else if (period === 'month') {
       current.setMonth(current.getMonth() + delta)
+      keepDayInMonth()
     } else if (period === 'year') {
       current.setFullYear(current.getFullYear() + delta)
+      keepDayInMonth()
     }
 
     const y = current.getFullYear()
@@ -210,7 +234,7 @@ export default function StatisticheView({ t, user }) {
       minute: '2-digit',
     })
 
-    const operatore = user?.nome || user?.username || 'Operatore di cassa'
+    const operatore = escapeHtml(user?.nome || user?.username || 'Operatore di cassa')
     const docTitle = `Prospetto_Statistiche_GV_${refDate}_${period}`
 
     const tierRowsHtml = (s.tierStats || []).map((t) => {

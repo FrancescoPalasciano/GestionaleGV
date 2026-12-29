@@ -73,16 +73,18 @@ public class GvService {
     }
 
     public GvPriceTierDTO addPriceTier(Long tabacchinoId, BigDecimal price) {
-        if (priceTierRepository.existsByTabacchinoIdAndPrice(tabacchinoId, price)) {
-            throw new IllegalArgumentException("La fascia di prezzo \u20AC " + price + " esiste gi\u00E0");
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
+        BigDecimal normalizedPrice = price.setScale(2, RoundingMode.HALF_UP);
+        if (priceTierRepository.existsByTabacchinoIdAndPrice(tabacchinoId, normalizedPrice)) {
+            throw new IllegalStateException("La fascia di prezzo \u20AC " + normalizedPrice + " esiste gi\u00E0");
         }
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
-        GvPriceTier tier = new GvPriceTier(tabacchino, price);
+        GvPriceTier tier = new GvPriceTier(tabacchino, normalizedPrice);
         GvPriceTier saved = priceTierRepository.save(tier);
         return toPriceTierDTO(saved);
     }
 
     public void deletePriceTier(Long tabacchinoId, BigDecimal price) {
+        lockTabacchino(tabacchinoId);
         priceTierRepository.deleteByTabacchinoIdAndPrice(tabacchinoId, price);
     }
 
@@ -107,7 +109,7 @@ public class GvService {
     /** Applica il delta al contatore del giorno (riga bloccata in scrittura) e restituisce anche la quantità precedente. */
     private SaleChange applySaleDelta(Long tabacchinoId, BigDecimal price, Integer delta) {
         LocalDate today = LocalDate.now();
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         BigDecimal normalizedPrice = price.setScale(2, RoundingMode.HALF_UP);
 
         Optional<GvSale> existingSaleOpt = saleRepository.findByTabacchinoIdAndPriceAndSaleDate(tabacchinoId, normalizedPrice, today);
@@ -156,6 +158,7 @@ public class GvService {
     }
 
     public void resetSalesToday(Long tabacchinoId) {
+        lockTabacchino(tabacchinoId);
         LocalDate today = LocalDate.now();
         List<GvSale> activeSales = saleRepository.findByTabacchinoIdAndSaleDateAndDeletedFalse(tabacchinoId, today);
         LocalDateTime now = LocalDateTime.now();
@@ -181,7 +184,7 @@ public class GvService {
     }
 
     public GvWinningDTO addWinning(Long tabacchinoId, GvWinningCreateRequest request) {
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         LocalDateTime now = LocalDateTime.now();
 
         // Se è una chiusura serale con modalità "replace", ripulisci (soft-delete) le vincite odierne
@@ -245,6 +248,7 @@ public class GvService {
     }
 
     public void deleteWinning(Long tabacchinoId, Long id) {
+        lockTabacchino(tabacchinoId);
         winningRepository.findById(id).ifPresent(w -> {
             if (w.getTabacchino().getId().equals(tabacchinoId)) {
                 w.setDeleted(true);
@@ -268,7 +272,7 @@ public class GvService {
     }
 
     public GvTransactionLogDTO logTransaction(Long tabacchinoId, GvTransactionLogCreateRequest request) {
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         LocalDateTime now = LocalDateTime.now();
 
         String timeRecorded = request.getTimeRecorded();
@@ -294,10 +298,15 @@ public class GvService {
     }
 
     public void deleteTransaction(Long tabacchinoId, Long id) {
+        lockTabacchino(tabacchinoId);
         GvTransactionLog transaction = transactionLogRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("Transazione non trovata"));
         if (!transaction.getTabacchino().getId().equals(tabacchinoId)) {
             throw new IllegalArgumentException("Transazione non trovata");
+        }
+        // Già annullata (doppio tocco o altro dispositivo): il contatore non va corretto una seconda volta
+        if (Boolean.TRUE.equals(transaction.getDeleted())) {
+            return;
         }
 
         if (transaction.getRelatedEntityId() != null
@@ -345,7 +354,7 @@ public class GvService {
     }
 
     public GvPurchaseDTO addPurchase(Long tabacchinoId, GvPurchaseCreateRequest request) {
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         LocalDate pDate = request.getPurchaseDate() != null ? request.getPurchaseDate() : LocalDate.now();
         GvPurchase purchase = new GvPurchase(
                 tabacchino,
@@ -372,7 +381,7 @@ public class GvService {
     }
 
     public GvPurchaseDTO addSteccaPurchase(Long tabacchinoId, BigDecimal price, int delta) {
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         LocalDate today = LocalDate.now();
 
         if (delta > 0) {
@@ -445,7 +454,7 @@ public class GvService {
      * al valore facciale. La fascia di prezzo viene creata se manca.
      */
     public GvPurchaseDTO addSinglesPurchase(Long tabacchinoId, GvSinglesPurchaseRequest request) {
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         BigDecimal price = request.getPrice().setScale(2, RoundingMode.HALF_UP);
         int tickets = request.getTickets();
         if (!priceTierRepository.existsByTabacchinoIdAndPrice(tabacchinoId, price)) {
@@ -498,11 +507,11 @@ public class GvService {
      */
     public List<GvPurchaseDTO> importInvoice(Long tabacchinoId, GvInvoiceImportRequest request) {
         String orderNumber = request.getOrderNumber();
+        Tabacchino tabacchino = lockTabacchino(tabacchinoId);
         if (isInvoiceImported(tabacchinoId, orderNumber)) {
             throw new IllegalStateException("L'ordine Lottomatica n. " + orderNumber + " è già stato caricato");
         }
 
-        Tabacchino tabacchino = getTabacchino(tabacchinoId);
         LocalDate pDate = request.getPurchaseDate() != null ? request.getPurchaseDate() : LocalDate.now();
 
         request.getLines().stream()
@@ -535,6 +544,7 @@ public class GvService {
     }
 
     public void deletePurchase(Long tabacchinoId, Long id) {
+        lockTabacchino(tabacchinoId);
         purchaseRepository.findById(id).ifPresent(p -> {
             if (p.getTabacchino().getId().equals(tabacchinoId)) {
                 p.setDeleted(true);
@@ -640,10 +650,13 @@ public class GvService {
                         tierCounts.merge(t.getPrice(), q, Integer::sum);
                     } else if ("gv_sub".equalsIgnoreCase(t.getType())) {
                         int q = t.getQuantity() != null ? t.getQuantity() : 1;
-                        tierCounts.merge(t.getPrice(), -q, (old, val) -> Math.max(0, old + val));
+                        tierCounts.merge(t.getPrice(), -q, Integer::sum);
                     }
                 }
             }
+            // Si azzera solo il saldo finale: lo storico arriva dal più recente, quindi uno storno
+            // si incontra prima della vendita che corregge e a metà somma il saldo può essere negativo
+            tierCounts.replaceAll((price, count) -> Math.max(0, count));
         } else {
             // Compatibilità con dati creati prima dell'introduzione del transaction log.
             for (GvSale s : sales) {
@@ -767,9 +780,9 @@ public class GvService {
         // ── Punti Grafico ────────────────────────────────────────────────────
         List<GvStatisticsDTO.ChartPoint> chartPoints = new ArrayList<>();
         if ("day".equals(p)) {
-            // 8 fasce orarie della giornata
+            // 8 fasce orarie che coprono le 24 ore: nessuna operazione resta fuori dal grafico
             int[][] slots = {
-                {6, 8}, {8, 10}, {10, 12}, {12, 14}, {14, 16}, {16, 18}, {18, 20}, {20, 23}
+                {0, 8}, {8, 10}, {10, 12}, {12, 14}, {14, 16}, {16, 18}, {18, 20}, {20, 24}
             };
             for (int[] slot : slots) {
                 int hStart = slot[0];
@@ -895,8 +908,12 @@ public class GvService {
         return m.find() ? Optional.of(new BigDecimal(m.group(1).replace(',', '.'))) : Optional.empty();
     }
 
-    private Tabacchino getTabacchino(Long tabacchinoId) {
-        return tabacchinoRepository.findById(tabacchinoId)
+    /**
+     * Blocca la riga della rivendita fino a fine transazione: le scritture dello stesso negozio (più dispositivi,
+     * tocchi ravvicinati, reinvii) si eseguono una alla volta e non si sovrascrivono a vicenda.
+     */
+    private Tabacchino lockTabacchino(Long tabacchinoId) {
+        return tabacchinoRepository.findByIdForUpdate(tabacchinoId)
                 .orElseThrow(() -> new RuntimeException("Tabacchino non trovato con id: " + tabacchinoId));
     }
 

@@ -447,3 +447,45 @@ svg { flex-shrink: 0; }
 .offline-lock-retry:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 3px; }
 @keyframes offline-lock-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .offline-lock, .offline-lock-spinner { animation: none; } }
+
+/* Operazioni in sospeso */
+.offline-lock-pending {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fff6e5;
+  color: #7a4b00;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.sync-alert {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1200;
+  width: min(420px, calc(100vw - 32px));
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 16px;
+  border: 1px solid #e3b04b;
+  border-radius: 10px;
+  background: #fffaf0;
+  color: #171717;
+  font-size: 13.5px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16);
+}
+
+.sync-alert p { margin: 6px 0; }
+.sync-alert ul { margin: 0 0 12px; padding-left: 18px; }
+
+.sync-alert button {
+  min-height: 44px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: #0f6b4f;
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}

@@ -1,0 +1,14 @@
+# Solo sviluppo locale: caricato in automatico da "docker compose up", ignorato dalla pubblicazione.
+services:
+  frontend:
+    # root: deve poter scrivere node_modules nel volume Docker
+    user: root
+    command: sh -c "npm install; npm run dev -- --host 0.0.0.0 --port 3000"
+    ports: !override
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./frontend:/workspace
+      - frontend-node-modules:/workspace/node_modules
+
+volumes:
+  frontend-node-modules:

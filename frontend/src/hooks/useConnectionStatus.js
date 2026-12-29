@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, NETWORK_ERROR_EVENT } from '../services/api.js'
+import { api, flushOutbox, NETWORK_ERROR_EVENT } from '../services/api.js'
 
 const ONLINE_POLL_MS = 15000
 const OFFLINE_POLL_MS = 4000
@@ -44,6 +44,8 @@ export default function useConnectionStatus() {
     try {
       await api.checkHealth()
       failuresRef.current = 0
+      // Prima di sbloccare l'app si inviano le operazioni rimaste in sospeso, così i dati ricaricati le contengono
+      await flushOutbox()
       applyStatus('online')
     } catch {
       failuresRef.current += 1
@@ -64,7 +66,7 @@ export default function useConnectionStatus() {
   }, [check])
 
   useEffect(() => {
-    const interval = setInterval(check, status === 'offline' ? OFFLINE_POLL_MS : ONLINE_POLL_MS)
+    const interval = setInterval(() => check(), status === 'offline' ? OFFLINE_POLL_MS : ONLINE_POLL_MS)
     return () => clearInterval(interval)
   }, [check, status])
 

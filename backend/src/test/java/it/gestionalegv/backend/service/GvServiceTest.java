@@ -60,6 +60,8 @@ class GvServiceTest {
         transactionRepository = mock(GvTransactionLogRepository.class);
         purchaseRepository = mock(GvPurchaseRepository.class);
         tabacchinoRepository = mock(TabacchinoRepository.class);
+        when(tabacchinoRepository.findByIdForUpdate(anyLong()))
+                .thenAnswer(inv -> Optional.of(tabacchino(inv.getArgument(0))));
         service = new GvService(priceTierRepository, saleRepository, winningRepository,
                 transactionRepository, purchaseRepository, tabacchinoRepository);
     }
@@ -154,7 +156,6 @@ class GvServiceTest {
     @Test
     void importingInvoiceStoresRealPacksTicketsAndAmountsAndCreatesMissingTiers() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         when(purchaseRepository.findByTabacchinoIdAndDeletedFalseOrderByPurchaseDateDesc(1L)).thenReturn(List.of());
         when(priceTierRepository.existsByTabacchinoIdAndPrice(1L, new BigDecimal("20.00"))).thenReturn(true);
         when(purchaseRepository.save(any(GvPurchase.class))).thenAnswer(inv -> inv.getArgument(0));
@@ -201,7 +202,6 @@ class GvServiceTest {
     @Test
     void addingSingleTicketsStoresFaceValueWithoutStecche() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         when(priceTierRepository.existsByTabacchinoIdAndPrice(1L, new BigDecimal("5.00"))).thenReturn(true);
         when(purchaseRepository.save(any(GvPurchase.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -224,7 +224,6 @@ class GvServiceTest {
     @Test
     void removingASteccaNeverTouchesSingleTickets() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         GvPurchase singles = new GvPurchase(owner, new BigDecimal("60.00"), 0, null, "12 biglietti singoli da € 5,00", LocalDate.now());
         singles.setPrice(new BigDecimal("5.00"));
         singles.setTickets(12);
@@ -241,7 +240,6 @@ class GvServiceTest {
     @Test
     void removingASteccaOnlyMatchesItsOwnPriceTier() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         // "€ 25,00" contiene "5,00": prima lo storno di una stecca da € 5 colpiva questa fornitura
         GvPurchase twentyFive = new GvPurchase(owner, new BigDecimal("300.00"), 1, null, "1 stecca da € 25,00 (12 pz)", LocalDate.now());
         twentyFive.setPrice(new BigDecimal("25.00"));
@@ -260,7 +258,6 @@ class GvServiceTest {
     @Test
     void removingASteccaFallsBackToTheDescriptionForLegacyRows() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         GvPurchase legacyFifteen = new GvPurchase(owner, new BigDecimal("300.00"), 1, null, "1 stecca da € 15,00 (20 pz)", LocalDate.now());
         GvPurchase legacyFive = new GvPurchase(owner, new BigDecimal("300.00"), 1, null, "1 stecca da € 5,00 (60 pz)", LocalDate.now());
         when(purchaseRepository.findByTabacchinoIdAndDeletedFalseOrderByPurchaseDateDesc(1L)).thenReturn(List.of(legacyFifteen, legacyFive));
@@ -274,7 +271,6 @@ class GvServiceTest {
     @Test
     void saleStornoBelowZeroLogsOnlyTheAppliedDeltaAndLocksTheRowOnce() {
         Tabacchino owner = tabacchino(1L);
-        when(tabacchinoRepository.findById(1L)).thenReturn(Optional.of(owner));
         GvSale sale = new GvSale(owner, new BigDecimal("5.00"), 3, LocalDate.now());
         when(saleRepository.findByTabacchinoIdAndPriceAndSaleDate(1L, new BigDecimal("5.00"), LocalDate.now()))
                 .thenReturn(Optional.of(sale));
@@ -293,6 +289,46 @@ class GvServiceTest {
         assertEquals(3, logged.getValue().getQuantity());
         assertEquals(new BigDecimal("15.00"), logged.getValue().getAmount());
         verify(saleRepository, times(1)).findByTabacchinoIdAndPriceAndSaleDate(1L, new BigDecimal("5.00"), LocalDate.now());
+    }
+
+    @Test
+    void stornoIsSubtractedEvenWhenTheLogIsReadFromTheMostRecent() {
+        LocalDate day = LocalDate.of(2026, 12, 1);
+        GvTransactionLog sale = transaction(tabacchino(1L), "gv_add", null);
+        sale.setRecordedAt(day.atTime(10, 0));
+        sale.setPrice(new BigDecimal("5"));
+        sale.setQuantity(5);
+        GvTransactionLog storno = transaction(tabacchino(1L), "gv_sub", null);
+        storno.setRecordedAt(day.atTime(11, 0));
+        storno.setPrice(new BigDecimal("5"));
+        storno.setQuantity(2);
+        when(priceTierRepository.findByTabacchinoIdOrderByPriceAsc(1L))
+                .thenReturn(List.of(new GvPriceTier(tabacchino(1L), new BigDecimal("5"))));
+        // Ordine reale della query: recordedAt decrescente, quindi lo storno arriva prima
+        when(transactionRepository.findByTabacchinoIdAndRecordedAtBetweenAndDeletedFalseOrderByRecordedAtDesc(
+                1L, day.atStartOfDay(), day.atTime(LocalTime.MAX))).thenReturn(List.of(storno, sale));
+
+        GvStatisticsDTO stats = service.getStatistics(1L, "day", day);
+
+        assertEquals(3, stats.getTotalTickets());
+        assertEquals(new BigDecimal("15"), stats.getTotalRevenue());
+    }
+
+    @Test
+    void deletingTheSameTransactionTwiceCorrectsTheCounterOnce() {
+        GvTransactionLog transaction = transaction(tabacchino(1L), "gv_add", null);
+        transaction.setPrice(new BigDecimal("5.00"));
+        transaction.setQuantity(2);
+        GvSale sale = new GvSale(tabacchino(1L), new BigDecimal("5.00"), 10, LocalDate.now());
+        when(transactionRepository.findById(10L)).thenReturn(Optional.of(transaction));
+        when(saleRepository.findByTabacchinoIdAndPriceAndSaleDate(1L, new BigDecimal("5.00"), LocalDate.now()))
+                .thenReturn(Optional.of(sale));
+        when(saleRepository.save(any(GvSale.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        service.deleteTransaction(1L, 10L);
+        service.deleteTransaction(1L, 10L);
+
+        assertEquals(8, sale.getQuantity());
     }
 
     private static Tabacchino tabacchino(Long id) {

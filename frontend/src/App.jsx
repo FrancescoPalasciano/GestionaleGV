@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { dictionaries } from './lang/i18n.js'
-import { api, tokenStorage } from './services/api.js'
+import { api, flushOutbox, pendingOperations, tokenStorage, OUTBOX_REJECTED_EVENT } from './services/api.js'
 import Sidebar from './components/Sidebar.jsx'
 import GrattaEVinciView from './components/GrattaEVinciView.jsx'
 import DashboardView from './components/DashboardView.jsx'
@@ -33,6 +33,9 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState('')
   const [successMsg, setSuccessMsg] = useState('')
   const { isOnline: backendOnline, isOffline, reconnectCount, retry: retryConnection } = useConnectionStatus()
+  // Operazioni in sospeso che il server non ha potuto registrare: vanno controllate dall'utente
+  const [rejectedOps, setRejectedOps] = useState([])
+  const pendingCount = isOffline && user ? pendingOperations().length : 0
   const [activeTab, setActiveTab] = useState('dashboard')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false)
@@ -78,6 +81,12 @@ export default function App() {
       active = false
       window.removeEventListener('auth:expired', handleExpiredSession)
     }
+  }, [])
+
+  useEffect(() => {
+    const handleRejected = (e) => setRejectedOps((prev) => [...prev, ...e.detail])
+    window.addEventListener(OUTBOX_REJECTED_EVENT, handleRejected)
+    return () => window.removeEventListener(OUTBOX_REJECTED_EVENT, handleRejected)
   }, [])
 
   // Close mobile sidebar on Escape or window resize > 900px
@@ -146,6 +155,8 @@ export default function App() {
           email: formData.email,
           password: formData.password,
         }, formData.rememberMe)
+        // Operazioni rimaste in sospeso per una sessione scaduta: si inviano prima di mostrare i dati
+        await flushOutbox()
         setUser(res)
         setSuccessMsg(t.messages.loginSuccess)
       } else {
@@ -188,6 +199,7 @@ export default function App() {
   const handleLogout = () => {
     api.logout()
     setUser(null)
+    setRejectedOps([])
     setSuccessMsg('')
     setErrorMsg('')
   }
@@ -292,6 +304,21 @@ export default function App() {
         </div>
       </div>
 
+      {rejectedOps.length > 0 && (
+        <div className="sync-alert" role="alert">
+          <strong>Operazioni da controllare</strong>
+          <p>Non è stato confermato il salvataggio di queste operazioni: verifica nello storico e, se mancano, reinseriscile.</p>
+          <ul>
+            {rejectedOps.map((op) => (
+              <li key={op.key}>
+                {op.label} — {new Date(op.createdAt).toLocaleString('it-IT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })} ({op.reason})
+              </li>
+            ))}
+          </ul>
+          <button type="button" onClick={() => setRejectedOps([])}>Ho controllato</button>
+        </div>
+      )}
+
       {isOffline && (
         <div className="offline-lock" role="alertdialog" aria-modal="true" aria-labelledby="offline-lock-title" aria-describedby="offline-lock-desc">
           <div className="offline-lock-card">
@@ -311,6 +338,13 @@ export default function App() {
               Il gestionale è bloccato finché la connessione non torna, così nessuna operazione va persa.
               Appena il servizio risponde, i dati vengono ricaricati in automatico.
             </p>
+            {pendingCount > 0 && (
+              <p className="offline-lock-pending">
+                {pendingCount === 1
+                  ? '1 operazione in attesa: verrà inviata al ritorno della connessione, non reinserirla.'
+                  : `${pendingCount} operazioni in attesa: verranno inviate al ritorno della connessione, non reinserirle.`}
+              </p>
+            )}
             <div className="offline-lock-status" aria-live="polite">
               <span className="offline-lock-spinner" aria-hidden="true" />
               Riconnessione in corso…

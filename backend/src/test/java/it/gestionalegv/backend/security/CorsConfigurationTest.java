@@ -1,7 +1,6 @@
 package it.gestionalegv.backend.security;
 
 import it.gestionalegv.backend.health.HealthController;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.HttpHeaders;
@@ -43,10 +42,14 @@ class CorsConfigurationTest {
                 .andExpect(header().string(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN, origin));
     }
 
-    @Test
-    void rejectsUnauthorizedOrigins() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "http://gestionale.sslip.io.example.com",
+            "https://evil.203.0.113.9.sslip.io"
+    })
+    void rejectsUnauthorizedOrigins(String origin) throws Exception {
         mvc.perform(options("/api/v1/auth/login")
-                        .header(HttpHeaders.ORIGIN, "http://gestionale.sslip.io.example.com")
+                        .header(HttpHeaders.ORIGIN, origin)
                         .header(HttpHeaders.ACCESS_CONTROL_REQUEST_METHOD, "POST"))
                 .andExpect(status().isForbidden())
                 .andExpect(header().doesNotExist(HttpHeaders.ACCESS_CONTROL_ALLOW_ORIGIN));
